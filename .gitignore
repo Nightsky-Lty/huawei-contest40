@@ -1,0 +1,8 @@
+build/
+tests/bench/
+tests/edge/
+*.o
+*.out
+.DS_Store
+__pycache__/
+*.pyc
