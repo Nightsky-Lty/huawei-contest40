@@ -1,3 +1,4 @@
+#include <climits>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -227,9 +228,12 @@ struct TaskGraph {
     long long lp_avg_mem = 0;   // lp_mem_area / max(1, cp_len)
     long long post_root_H = 0;  // exact drain headroom on same GPU immediately after root is scheduled
     long long mem_area = 0;     // exact earliest-start memory * time area (captures residual skips!)
+    long long min_edge_area = 0; // provably admissible lower bound sum_e s_e * (tau_u + tau_v)
     long long lp_mem_area = 0;  // exact LP-schedule memory * time area
     long long suf_par_area = 0; // exact integral of suf_par_peak(t) over [0, cp_len] (admission-budget area!)
     long long lp_suf_par_area = 0; // exact integral of lp_suf_par_peak(t) over [0, cp_len]
+    long long prof_mem[8] = {0,0,0,0,0,0,0,0};
+    long long prof_dt = 1;
     double elig_frac = 1.0;     // fraction of total cluster memory on GPUs with M[k] >= seq_peak
     int elig_K = 1;             // largest k with M[k] >= seq_peak (since M[1..K] is non-increasing)
     int node_off = 0;           // offset in global flat arrays
@@ -237,6 +241,22 @@ struct TaskGraph {
     int blk_off = 0;            // offset in blk_{home,g1}
     int n_blks = 0;             // ceil(n / 16) when 64 <= n <= 1024, else 0
 
+    void fill_prof_bins(const vector<pair<long long, long long>>& evs) {
+        prof_dt = max(1LL, (cp_len + 7) / 8);
+        for (int b = 0; b < 8; ++b) prof_mem[b] = 0;
+        long long cm = 0, prev_t = 0;
+        size_t i = 0;
+        while (i < evs.size()) {
+            long long t = evs[i].first;
+            if (t > prev_t && cm > 0) {
+                int b0 = (int)min(7LL, max(0LL, prev_t / prof_dt));
+                int b1 = (int)min(7LL, max(0LL, (t - 1) / prof_dt));
+                for (int b = b0; b <= b1; ++b) if (cm > prof_mem[b]) prof_mem[b] = cm;
+            }
+            while (i < evs.size() && evs[i].first == t) { cm += evs[i].second; ++i; }
+            prev_t = t;
+        }
+    }
     void preprocess() {
         out_e.assign(n + 1, {});
         in_e.assign(n + 1, {});
@@ -303,6 +323,7 @@ struct TaskGraph {
         // Exact earliest-start memory-time area & full-parallel peak memory `par_peak`:
         // Edge (u, v) of size s resides in GPU memory for [est[u], est[v] + tau[v])
         mem_area = 0;
+        min_edge_area = 0;
         node_mem_area.assign(n + 1, 0);
         vector<pair<long long, long long>> pevs;
         pevs.reserve(e * 2);
@@ -312,6 +333,7 @@ struct TaskGraph {
             long long t_end = est[v] + tau[v];
             long long area = (long long)edges[i].s * (t_end - t_start);
             mem_area += area;
+            min_edge_area += (long long)edges[i].s * (long long)(tau[u] + tau[v]);
             long long half = area / 2;
             node_mem_area[u] += half;
             node_mem_area[v] += (area - half);
@@ -319,6 +341,7 @@ struct TaskGraph {
             pevs.push_back({t_end, -edges[i].s});
         }
         sort(pevs.begin(), pevs.end());
+        fill_prof_bins(pevs);
         long long pcur = 0;
         par_peak = 0;
         vector<pair<long long, long long>> prof;
@@ -746,6 +769,7 @@ struct Policy {
     bool use_lp_ws = false;     // use LP-schedule memory profile (lp_par_peak, lp_mem_area, lp_suf_par_peak)
     double lam_mem = 0.5;
     double edf_beta = 0.0;
+    bool use_temp_prof = false;
 };
 
 static inline double process_cpu_ms() {
@@ -914,6 +938,7 @@ struct SchedulerState {
 
     // Offline & online fast sorted waiting list + O(1) suffix-min / block-min skip arrays
     bool offline_sorted_mode = false;
+    long long cur_dispatch_t = 0;
     bool track_par_ws = false;
     vector<pair<double, int>> sorted_waiting;
     vector<long long> suffix_min_root_mem;
@@ -1043,6 +1068,72 @@ struct SchedulerState {
             blk_home.clear();
             blk_g1.clear();
         }
+        waiting_tasks.assign(o.waiting_tasks.begin(), o.waiting_tasks.end());
+        live_tasks.assign(o.live_tasks.begin(), o.live_tasks.end());
+        active_count = o.active_count;
+        fin_pq.copy_from(o.fin_pq);
+        dealloc_pq.copy_from(o.dealloc_pq);
+        jit_pq.copy_from(o.jit_pq);
+        offline_sorted_mode = o.offline_sorted_mode;
+        track_par_ws = o.track_par_ws;
+        wait_cursor = o.wait_cursor;
+        online_idx_valid = false;
+    }
+
+    // Exact fast snapshot: copies ONLY unfinished (live + waiting) tasks' flat node/block slices!
+    void copy_unfinished_from(const SchedulerState& o) {
+        if (inst != o.inst || ts.size() != o.ts.size() || live_on_gpu_flat.size() != o.live_on_gpu_flat.size() ||
+            (o.live_tasks.size() + o.waiting_tasks.size()) * 2 >= (size_t)o.inst->arrived_tasks) {
+            copy_from(o);
+            return;
+        }
+        if (rem_in_deg_flat.size() < o.rem_in_deg_flat.size()) {
+            rem_in_deg_flat.resize(o.rem_in_deg_flat.size());
+            sched_gpu_flat.resize(o.sched_gpu_flat.size());
+            node_fin_flat.resize(o.node_fin_flat.size());
+            ready_flat.resize(o.ready_flat.size());
+        }
+        if (blk_home.size() < o.blk_home.size()) {
+            rem_in_home_flat.resize(o.rem_in_home_flat.size());
+            rem_in_g1_flat.resize(o.rem_in_g1_flat.size());
+            blk_home.resize(o.blk_home.size());
+            blk_g1.resize(o.blk_g1.size());
+        }
+        scheduled_total = o.scheduled_total;
+        cur_max_F = o.cur_max_F;
+        cur_max_C = o.cur_max_C;
+        cur_sum_D = o.cur_sum_D;
+        argmax_C = o.argmax_C;
+        argmax_F = o.argmax_F;
+        rem_unfinished_cnt = o.rem_unfinished_cnt;
+        sum_unfinished_A = o.sum_unfinished_A;
+        sum_waiting_cp = o.sum_waiting_cp;
+        mem_used.assign(o.mem_used.begin(), o.mem_used.end());
+        peak_mem.assign(o.peak_mem.begin(), o.peak_mem.end());
+        running.assign(o.running.begin(), o.running.end());
+        free_slot_mask = o.free_slot_mask;
+        cur_L_gpu.assign(o.cur_L_gpu.begin(), o.cur_L_gpu.end());
+        ws_reserved.assign(o.ws_reserved.begin(), o.ws_reserved.end());
+        active_on_gpu.assign(o.active_on_gpu.begin(), o.active_on_gpu.end());
+        for (int k = 1; k <= K; ++k) live_on_home[k].assign(o.live_on_home[k].begin(), o.live_on_home[k].end());
+        ts.assign(o.ts.begin(), o.ts.end());
+        auto copy_task = [&](int id) {
+            const TaskGraph& tg = inst->tasks[id];
+            int off = tg.node_off, n = tg.n;
+            memcpy(rem_in_deg_flat.data() + off, o.rem_in_deg_flat.data() + off, (size_t)n * sizeof(int));
+            memcpy(sched_gpu_flat.data() + off, o.sched_gpu_flat.data() + off, (size_t)n * sizeof(int8_t));
+            memcpy(node_fin_flat.data() + off, o.node_fin_flat.data() + off, (size_t)n * sizeof(long long));
+            memcpy(ready_flat.data() + off, o.ready_flat.data() + off, (size_t)n * sizeof(int));
+            memcpy(live_ptr(id), o.live_ptr(id), (size_t)K_stride * sizeof(long long));
+            if (tg.n_blks > 0) {
+                memcpy(rem_in_home_flat.data() + tg.blk_node_off, o.rem_in_home_flat.data() + tg.blk_node_off, (size_t)n * sizeof(long long));
+                memcpy(rem_in_g1_flat.data() + tg.blk_node_off, o.rem_in_g1_flat.data() + tg.blk_node_off, (size_t)n * sizeof(long long));
+                memcpy(blk_home.data() + tg.blk_off, o.blk_home.data() + tg.blk_off, (size_t)tg.n_blks * sizeof(HDBlk));
+                memcpy(blk_g1.data() + tg.blk_off, o.blk_g1.data() + tg.blk_off, (size_t)tg.n_blks * sizeof(HDBlk));
+            }
+        };
+        for (int id : o.live_tasks) copy_task(id);
+        for (int id : o.waiting_tasks) copy_task(id);
         waiting_tasks.assign(o.waiting_tasks.begin(), o.waiting_tasks.end());
         live_tasks.assign(o.live_tasks.begin(), o.live_tasks.end());
         active_count = o.active_count;
@@ -1592,6 +1683,11 @@ struct SchedulerState {
     }
 
     void advance_to(long long launch_t) {
+        advance_to(launch_t, [](int, int){});
+    }
+
+    template<class Ready>
+    void advance_to(long long launch_t, Ready on_ready) {
         while (!dealloc_pq.empty() && dealloc_pq.top().t_free <= launch_t) {
             DeallocEvent ev = dealloc_pq.top();
             dealloc_pq.pop();
@@ -1616,6 +1712,7 @@ struct SchedulerState {
                 int w = tg.edges[ei].v;
                 if (--rid[w] == 0) {
                     ready_flat[st.ready_end++] = w;
+                    on_ready(ev.id, w);
                 }
             }
         }
@@ -2028,6 +2125,38 @@ struct SchedulerState {
 
         int cands[65];
         double cscores[65];
+        static long long gpu_proj[65][8];
+        const bool use_tprof = (pol.use_temp_prof && st.state == 0 && K > 1 && active_count > 0);
+        if (use_tprof) {
+            for (int k = 1; k <= K; ++k) {
+                if (active_on_gpu[k] > 0 && running[k] < B) {
+                    for (int b = 0; b < 8; ++b) gpu_proj[k][b] = 0;
+                }
+            }
+            long long dt = tg.prof_dt;
+            for (int j : live_tasks) {
+                const TaskRunState& stj = ts[j];
+                if (stj.state != 2) continue;
+                int gk = stj.home_gpu;
+                if (running[gk] >= B) continue;
+                const TaskGraph& tgj = inst->tasks[j];
+                long long el = cur_dispatch_t - stj.first_start;
+                if (el < 0) el = 0;
+                long long dtj = tgj.prof_dt;
+                int bj0 = (int)(el / dtj);
+                if (bj0 >= 8) continue;
+                for (int bj = bj0; bj < 8; ++bj) {
+                    long long m = tgj.prof_mem[bj];
+                    if (m <= 0) continue;
+                    long long t_lo = max(0LL, (long long)bj * dtj - el);
+                    long long t_hi = (long long)(bj + 1) * dtj - el;
+                    if (t_hi <= 0) continue;
+                    int b0 = (int)min(7LL, t_lo / dt);
+                    int b1 = (int)min(7LL, (t_hi - 1) / dt);
+                    for (int b = b0; b <= b1; ++b) gpu_proj[gk][b] += m;
+                }
+            }
+        }
         int nc = 0;
 
         const double inv_total_in = (total_in > 0) ? (1.0 / (double)total_in) : 0.0;
@@ -2083,12 +2212,35 @@ struct SchedulerState {
                 // Best-Fit Memory Bin Packing: protect big GPUs from tiny tasks, pack tightly!
                 double cap_excess = (double)max(0LL, Mk - base_pk) * inv_M1;
                 sc += 28.0 * util_ws - 38.0 * cap_excess - 8.0 * util_run;
+            } else if (pol.gpu_fit_mode == 5) {
+                // Match the expected byte demand per slot to the memory
+                // per free slot on this device. Count local inputs as
+                // reusable and cross-device inputs at full cost.
+                double bytes = st.state == 0
+                    ? (double)tg.lp_mem_area / max(1LL, tg.total_work)
+                    : (double)(out_m + total_in);
+                double need = bytes * (B - running[k]);
+                double have = (double)(Mk - peak_mem[k] + rk);
+                double mismatch = abs(have - need) / max(1.0, have + need);
+                sc *= 0.17;
+                sc -= 42.0 * mismatch + 32.0 * util_run + 23.0 * util_mem + 5.0 * util_ws;
             } else if (pol.gpu_fit_mode == 4) {
                 // Root-only cap_excess: protect big GPUs for new task homes, spread child kernels freely!
                 double cap_excess = (st.state == 0) ? ((double)max(0LL, Mk - tg.seq_peak) * inv_M1) : 0.0;
                 sc -= 24.0 * cap_excess + 22.0 * util_ws + 26.0 * util_run + 12.0 * util_mem;
             } else {
                 sc += 22.0 * ((double)(Mk - pm_after) * inv_M1) - 20.0 * util_run;
+            }
+            if (use_tprof && active_on_gpu[k] > 0) {
+                double ov = 0.0, ip = 0.0;
+                for (int b = 0; b < 8; ++b) {
+                    long long pm = gpu_proj[k][b], cm = tg.prof_mem[b];
+                    long long tot = pm + cm;
+                    if (tot > Mk) ov += (double)(tot - Mk);
+                    ip += (double)pm * (double)cm;
+                }
+                double invk = inv_Mk;
+                sc -= 35.0 * (ov * invk * 0.125) + 25.0 * (ip * invk * invk * 0.125);
             }
             sc += 0.01 * k;
 
@@ -2225,6 +2377,7 @@ struct SchedulerState {
                      const vector<double>* task_mult = nullptr,
                      const vector<int>* pref_gpu = nullptr,
                      const vector<uint8_t>* cp_fastlane = nullptr) {
+        cur_dispatch_t = launch_t;
         if (offline_sorted_mode) advance_wait_cursor();
         else if (!waiting_tasks.empty()) ensure_online_wait_index(pol);
 
@@ -3004,12 +3157,92 @@ struct SchedulerState {
         }
     }
 
+
+    // Provably admissible SPT cumulative-load lower bound L_C / L_M (Astra #4.2).
+    // Guarded to rem_unfinished_cnt <= 200 so large-N instances pay zero O(N log N) sorting cost.
+    inline long long tight_lb_V(long long t) const {
+        long long base_lb = cur_sum_D + (long long)rem_unfinished_cnt * t - sum_unfinished_A;
+        long long m = rem_unfinished_cnt;
+        if (m < 3 || m > 200) {
+            return base_lb + sum_waiting_cp + max(cur_max_C, t) + cur_max_F;
+        }
+        static vector<long long> ws, as;
+        ws.clear();
+        as.clear();
+        long long tot_w = 0, tot_a = 0;
+        const int N = inst->N;
+        for (int id = 1; id <= N; ++id) {
+            const TaskRunState& st = ts[id];
+            if (st.state == 3) continue;
+            long long rw = st.rem_work;
+            ws.push_back(rw);
+            tot_w += rw;
+            if (st.state == 0) {
+                long long ma = inst->tasks[id].min_edge_area;
+                as.push_back(ma);
+                tot_a += ma;
+            }
+        }
+        sort(ws.begin(), ws.end());
+        __int128 sw = 0;
+        long long wm = (long long)ws.size();
+        for (long long j = 0; j < wm; ++j) sw += (__int128)(wm - j) * ws[j];
+        long long kb = max(1LL, (long long)K * (long long)B);
+        long long lc = (long long)(sw / kb) - wm;
+        long long mc = max(cur_max_C, t + (tot_w / kb) - 1);
+
+        long long lm = 0;
+        long long am = (long long)as.size();
+        if (am >= 2 && inst->sum_M > 0) {
+            sort(as.begin(), as.end());
+            __int128 sa = 0;
+            for (long long j = 0; j < am; ++j) sa += (__int128)(am - j) * as[j];
+            lm = (long long)(sa / inst->sum_M) - am;
+            long long mc_m = t + (tot_a / inst->sum_M) - 1;
+            if (mc_m > mc) mc = mc_m;
+        }
+        long long rem_d = max(sum_waiting_cp, max(lc, lm));
+        return base_lb + rem_d + mc + cur_max_F;
+    }
+
+    // Fluid-Smith residual flow estimator for horizon-truncated congested mem_dom online rollouts.
+    inline long long fluid_smith_flow(long long t) const {
+        long long base_d = cur_sum_D + (long long)rem_unfinished_cnt * t - sum_unfinished_A;
+        if (rem_unfinished_cnt <= 0) return cur_sum_D;
+        static vector<pair<double, long long>> ps;
+        ps.clear();
+        const double inv_kb = inst->inv_KB;
+        const double inv_sm = inst->inv_sum_M;
+        const int N = inst->N;
+        for (int id = 1; id <= N; ++id) {
+            const TaskRunState& st = ts[id];
+            if (st.state == 3) continue;
+            long long rw = st.rem_work;
+            if (st.running_cnt > 0) {
+                long long ifr = st.inflight_fin_sum - (long long)st.running_cnt * t;
+                if (ifr > 0) rw += ifr;
+            }
+            double p = max((double)rw * inv_kb, (double)st.rem_mem_area * inv_sm);
+            long long cp_rem = max(0LL, st.proj_sink - t);
+            if (st.state == 0) cp_rem = max(cp_rem, inst->tasks[id].cp_len);
+            ps.push_back({p, cp_rem});
+        }
+        sort(ps.begin(), ps.end());
+        double cum = 0.0, rem_sum = 0.0;
+        for (const auto& pr : ps) {
+            cum += pr.first;
+            rem_sum += max(cum, (double)pr.second);
+        }
+        return base_d + (long long)rem_sum;
+    }
+
     long long simulate_edf(long long start_launch_t, const Policy& pol,
                            const vector<long long>& init_D, double alpha,
                            vector<Decision>& out_decs,
                            const vector<int>* pref_gpu = nullptr,
                            long long cutoff_V = numeric_limits<long long>::max(),
-                           double hard_cpu_limit_ms = 0.0) {
+                           double hard_cpu_limit_ms = 0.0,
+                           int max_launches = 0) {
         out_decs.clear();
         offline_sorted_mode = true;
         track_par_ws = pol.use_par_peak;
@@ -3073,10 +3306,12 @@ struct SchedulerState {
                 if (process_cpu_ms() >= hard_cpu_limit_ms) return numeric_limits<long long>::max();
             }
             if (cutoff_V < numeric_limits<long long>::max()) {
-                long long lb_V = cur_sum_D + (long long)rem_unfinished_cnt * t - sum_unfinished_A + sum_waiting_cp
-                               + max(cur_max_C, t) + cur_max_F;
+                long long lb_V = ((sim_steps & 63) == 0) ? tight_lb_V(t)
+                               : (cur_sum_D + (long long)rem_unfinished_cnt * t - sum_unfinished_A + sum_waiting_cp
+                                  + max(cur_max_C, t) + cur_max_F);
                 if (lb_V > cutoff_V) return lb_V;
             }
+            cur_dispatch_t = t;
             advance_to(t);
             while (w_head < nw && ts[wait_ord[w_head]].state != 0) w_head++;
 
@@ -3340,10 +3575,14 @@ struct SchedulerState {
             if (pol.no_banker && scheduled_total == prev_sched && nxt == numeric_limits<long long>::max()) {
                 return numeric_limits<long long>::max();
             }
-            if (nxt == numeric_limits<long long>::max() || nxt <= t) t++;
-            else t = nxt;
+            long long next_t = (nxt == numeric_limits<long long>::max() || nxt <= t) ? (t + 1) : nxt;
+            if (max_launches > 0 && (int)out_decs.size() >= max_launches) {
+                advance_to(next_t);
+                return fluid_smith_flow(next_t);
+            }
+            t = next_t;
         }
-        return cur_sum_D + cur_max_C + cur_max_F;
+        return (max_launches > 0) ? cur_sum_D : (cur_sum_D + cur_max_C + cur_max_F);
     }
 
     long long simulate_to_completion(long long start_launch_t, const Policy& pol,
@@ -3352,7 +3591,8 @@ struct SchedulerState {
                                      const vector<int>* pref_gpu = nullptr,
                                      const vector<uint8_t>* cp_fastlane = nullptr,
                                      long long cutoff_V = numeric_limits<long long>::max(),
-                                     double hard_cpu_limit_ms = 0.0) {
+                                     double hard_cpu_limit_ms = 0.0,
+                                     int max_launches = 0) {
         out_decs.clear();
         offline_sorted_mode = true;
         track_par_ws = pol.use_par_peak;
@@ -3376,8 +3616,9 @@ struct SchedulerState {
                 }
             }
             if (cutoff_V < numeric_limits<long long>::max()) {
-                long long lb_V = cur_sum_D + (long long)rem_unfinished_cnt * t - sum_unfinished_A + sum_waiting_cp
-                               + max(cur_max_C, t) + cur_max_F;
+                long long lb_V = ((sim_steps & 63) == 0) ? tight_lb_V(t)
+                               : (cur_sum_D + (long long)rem_unfinished_cnt * t - sum_unfinished_A + sum_waiting_cp
+                                  + max(cur_max_C, t) + cur_max_F);
                 if (lb_V > cutoff_V) return lb_V;
             }
             advance_to(t);
@@ -3406,15 +3647,14 @@ struct SchedulerState {
                     if (earliest_f < numeric_limits<long long>::max() && earliest_f + 10 < nxt) nxt = earliest_f;
                 }
             }
-            if (nxt == numeric_limits<long long>::max()) {
-                t++;
-            } else if (nxt > t) {
-                t = nxt;
-            } else {
-                t++;
+            long long next_t = (nxt == numeric_limits<long long>::max() || nxt <= t) ? (t + 1) : nxt;
+            if (max_launches > 0 && (int)out_decs.size() >= max_launches) {
+                advance_to(next_t);
+                return fluid_smith_flow(next_t);
             }
+            t = next_t;
         }
-        return cur_sum_D + cur_max_C + cur_max_F;
+        return (max_launches > 0) ? cur_sum_D : (cur_sum_D + cur_max_C + cur_max_F);
     }
 };
 
@@ -3832,6 +4072,513 @@ static void compact_calendar_pass1(const SchedulerState& base_state, long long s
     }
 }
 
+// Fast B&B Persistent-Heap Multi-Policy Deadline + GPU-Placement SA.
+// Each vertex enters the heap once via advance_to(t, push); exact admissible
+// SPT-load B&B prunes dominated trials; next_event_time() wakes on both finishes and cross-GPU frees.
+static void refine_static_deadlines(const SchedulerState& base, long long start, double deadline,
+                                    long long& bestV, vector<Decision>& best,
+                                    const Policy* seed_pol = nullptr) {
+    const Instance& in = *base.inst;
+    int n = in.N;
+    struct Item {
+        long long key;
+        long long d_tie;
+        int id, v;
+        bool operator>(const Item& o) const {
+            if (key != o.key) return key > o.key;
+            if (d_tie != o.d_tie) return d_tie > o.d_tie;
+            return id > o.id;
+        }
+    };
+    vector<int> ids;
+    ids.reserve(n);
+    for (int i = 1; i <= n; ++i) if (base.ts[i].unscheduled_cnt) ids.push_back(i);
+    if (ids.size() < 2 || best.empty()) return;
+
+    auto extract_C = [&](const vector<Decision>& decs, vector<long long>& outD) {
+        outD.assign(n + 1, 0);
+        for (int i : ids) outD[i] = base.ts[i].max_end;
+        for (const auto& d : decs) {
+            long long en = d.start_t + in.tasks[d.id].tau[d.v] - 1;
+            if (en > outD[d.id]) outD[d.id] = en;
+        }
+        for (int i : ids) {
+            if (outD[i] <= 0) outD[i] = max(start, in.tasks[i].arrival + in.tasks[i].cp_len);
+        }
+    };
+
+    vector<long long> D;
+    extract_C(best, D);
+    long long cap = (seed_pol && seed_pol->f_cap > 0) ? seed_pol->f_cap : 0;
+    if (cap == 0) {
+        for (const auto& d : best) {
+            if (base.ts[d.id].state == 0 && d.v == in.tasks[d.id].prewarm_root)
+                cap = max(cap, d.start_t - in.tasks[d.id].arrival);
+        }
+    }
+
+    static vector<Decision> proposal;
+    static MinHeap<Item> ready;
+    static SchedulerState sim;
+    static vector<Item> blocked;
+
+    auto run = [&](const Policy& pol, const vector<long long>& target, double alpha, long long f,
+                   const vector<int>* pg, long long cut_lim, int& out_argC, long long& out_maxF) -> long long {
+        proposal.clear();
+        sim.copy_unfinished_from(base);
+        sim.offline_sorted_mode = true;
+        ready.clear();
+        const bool chk_b = !pol.no_banker;
+        auto push = [&](int i, int v) {
+            const auto& g = in.tasks[i];
+            long long key = target[i] - (long long)(alpha * g.blevel[v]);
+            if (f && !base.ts[i].state && v == g.prewarm_root) key = min(key, f + g.arrival);
+            ready.push({key, target[i], i, v});
+        };
+        for (int i : ids) {
+            const auto& st = base.ts[i];
+            for (int j = st.ready_beg; j < st.ready_end; ++j) push(i, base.ready_flat[j]);
+        }
+        int steps = 0;
+        long long t = start;
+        const size_t target_sz = best.size();
+        while (proposal.size() < target_sz) {
+            if ((++steps & 127) == 0 && process_cpu_ms() >= deadline)
+                return numeric_limits<long long>::max();
+            if (cut_lim < numeric_limits<long long>::max()) {
+                long long lb_V = ((steps & 63) == 0) ? sim.tight_lb_V(t)
+                               : (sim.cur_sum_D + (long long)sim.rem_unfinished_cnt * t - sim.sum_unfinished_A
+                                  + sim.sum_waiting_cp + max(sim.cur_max_C, t) + sim.cur_max_F);
+                if (lb_V > cut_lim) return lb_V;
+            }
+            sim.advance_to(t, push);
+            blocked.clear();
+            while (!ready.empty() && sim.free_slot_mask) {
+                auto e = ready.top();
+                ready.pop();
+                int pgi = (pg && !pg->empty()) ? (*pg)[e.id] : 0;
+                int gpu = sim.pick_gpu(e.id, e.v, pol, chk_b, pgi, false);
+                if (gpu < 1) {
+                    blocked.push_back(e);
+                    if (blocked.size() >= 16) break;
+                    continue;
+                }
+                sim.commit_launch(e.id, e.v, gpu, t, proposal, pol);
+            }
+            for (const auto& e : blocked) ready.push(e);
+            if (proposal.size() >= target_sz) break;
+            long long nxt = sim.next_event_time();
+            if (nxt == numeric_limits<long long>::max()) return numeric_limits<long long>::max();
+            t = (nxt > t) ? nxt : (t + 1);
+        }
+        out_argC = sim.argmax_C;
+        out_maxF = sim.cur_max_F;
+        return sim.cur_sum_D + sim.cur_max_C + sim.cur_max_F;
+    };
+
+    bool het_gpus = (in.K > 1 && in.M[in.K] < in.M[1] * 7 / 10);
+    vector<Policy> pcands;
+    {
+        Policy p1{};
+        p1.allow_split = true; p1.allow_small_home = true; p1.aggressive_pin = true;
+        p1.gpu_fit_mode = 1; p1.no_banker = true; p1.ws_oversub = 0.0;
+        pcands.push_back(p1);
+    }
+    if (seed_pol && seed_pol->gpu_fit_mode != 1) {
+        Policy p0 = *seed_pol;
+        p0.no_banker = true; p0.ws_oversub = 0.0; p0.allow_small_home = true;
+        pcands.push_back(p0);
+    }
+    if (het_gpus) {
+        Policy p5{};
+        p5.allow_split = true; p5.allow_small_home = true; p5.aggressive_pin = false;
+        p5.gpu_fit_mode = 5; p5.no_banker = true; p5.ws_oversub = 0.0;
+        pcands.push_back(p5);
+    }
+
+    Policy pol = pcands[0];
+    long long low = numeric_limits<long long>::max();
+    vector<long long> bestD = D;
+    long long bestCap = cap, bestMF = 0;
+    double bestAlpha = 1.0;
+    int bestArgC = -1;
+
+    double probe_t0 = process_cpu_ms();
+    int max_p = (deadline - probe_t0 > 35.0) ? (int)pcands.size() : 1;
+    for (int pi = 0; pi < max_p && process_cpu_ms() < deadline; ++pi) {
+        int ac = -1; long long mf = 0;
+        long long v = run(pcands[pi], D, 1.0, cap, nullptr, numeric_limits<long long>::max(), ac, mf);
+        bool take = (low == numeric_limits<long long>::max()) || (v < bestV);
+        if (take && v < numeric_limits<long long>::max()) {
+            low = v; pol = pcands[pi]; bestArgC = ac; bestMF = mf;
+            if (v < bestV) {
+                bestV = v; best.swap(proposal);
+                extract_C(best, bestD);
+            } else {
+                bestD = D;
+            }
+        }
+    }
+    if (low == numeric_limits<long long>::max() && seed_pol && deadline - process_cpu_ms() > 25.0) {
+        Policy pb = *seed_pol;
+        pb.no_banker = false; pb.ws_oversub = 0.0; pb.allow_split = true; pb.allow_small_home = true;
+        if (het_gpus) { pb.gpu_fit_mode = 5; pb.aggressive_pin = false; }
+        int ac = -1; long long mf = 0;
+        long long v = run(pb, D, 1.0, cap, nullptr, numeric_limits<long long>::max(), ac, mf);
+        if (v < low) {
+            low = v; pol = pb; bestArgC = ac; bestMF = mf;
+            extract_C(proposal, bestD);
+        }
+        if (v < bestV) {
+            bestV = v; best.swap(proposal);
+            extract_C(best, bestD);
+        }
+    }
+    if (low == numeric_limits<long long>::max()) return;
+
+    uint64_t seed = (uint64_t)bestV + 37ULL;
+    auto rnd = [&]() {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        return seed;
+    };
+    auto uniform = [&]() { return (rnd() % 1000000 + 0.5) * 1e-6; };
+    double begin = process_cpu_ms();
+
+    vector<long long> curD = bestD;
+    long long cur = low, curCap = bestCap, curMF = bestMF;
+    double alpha = bestAlpha;
+    int curAC = bestArgC;
+    vector<int> ord = ids;
+    sort(ord.begin(), ord.end(), [&](int a, int b) { return curD[a] < curD[b]; });
+    int bad = 0, stale = 0, acc_s = 0;
+
+    for (int it = 0; it < 24000; ++it) {
+        double now = process_cpu_ms();
+        if (now >= deadline) break;
+        double frac = (now - begin) / max(1.0, deadline - begin);
+        if (stale > 90 && cur > low) {
+            curD = bestD; curCap = bestCap; alpha = bestAlpha; cur = low; curAC = bestArgC; curMF = bestMF;
+            stale = 0; acc_s = 16;
+        }
+        if (acc_s >= 16) {
+            sort(ord.begin(), ord.end(), [&](int a, int b) { return curD[a] < curD[b]; });
+            acc_s = 0;
+        }
+        vector<long long> next = curD;
+        long long f = curCap;
+        double a = alpha;
+        int op = (int)(rnd() % 100);
+        if (op < 6 && ord.size() >= 2) {
+            size_t idx = rnd() % (ord.size() - 1);
+            size_t span = ord.size() - 1 - idx;
+            size_t dist = 1 + (rnd() % min<size_t>(6, span));
+            swap(next[ord[idx]], next[ord[idx + dist]]);
+        } else if (op < 10 && curAC >= 1 && curAC <= n) {
+            long long lb = in.tasks[curAC].arrival + in.tasks[curAC].cp_len;
+            next[curAC] = max(lb, next[curAC] - (long long)((0.05 + 0.20 * uniform()) * max(0LL, next[curAC] - lb)));
+        } else if (op < 17) {
+            a = 0.80 + uniform() * 0.45;
+        } else if (op < 26) {
+            long long rf = (f > 0) ? f : max(1LL, curMF);
+            f = min(bestV, max(1LL, (long long)(rf * (0.70 + uniform() * 0.60))));
+        } else {
+            int i = ids[rnd() % ids.size()];
+            long long width = in.tasks[i].cp_len;
+            next[i] += (long long)((uniform() - 0.54) * width * (op < 74 ? 0.38 : 1.5));
+        }
+        double temp = max(1.0, (double)(bestV - base.cur_sum_D) * 0.0006) * exp(-4.5 * frac);
+        long long acc_lim = cur + (long long)floor(-temp * log(max(1e-12, uniform())));
+        long long cut_lim = max(bestV - 1, acc_lim);
+        int ac = -1; long long mf = 0;
+        long long val = run(pol, next, a, f, nullptr, cut_lim, ac, mf);
+        if (val == numeric_limits<long long>::max()) {
+            if (++bad > 10) break;
+            continue;
+        }
+        if (val <= acc_lim) {
+            cur = val; curCap = f; alpha = a; curAC = ac; curMF = mf; acc_s++;
+            if (val < bestV) {
+                bestV = val; best.swap(proposal);
+                extract_C(best, curD);
+                bestD = curD; low = val; bestCap = f; bestAlpha = a; bestArgC = ac; bestMF = mf; stale = 0;
+            } else if (val < low) {
+                low = val; bestD = next; curD.swap(next); bestCap = f; bestAlpha = a; bestArgC = ac; bestMF = mf; stale = 0;
+            } else {
+                curD.swap(next); stale++;
+            }
+        } else {
+            stale++;
+        }
+    }
+}
+
+// Advance a kernel without moving its successors. Before its original
+// start the extra memory is outputs + remote inputs while it runs, and
+// outputs - local inputs once finished. Source GPUs only free earlier.
+static void advance_kernels(const SchedulerState& base, long long start, vector<Decision>& plan,
+                            double stop) {
+    const auto& in = *base.inst;
+    if (plan.empty()) return;
+    vector<int8_t> gpu = base.sched_gpu_flat;
+    vector<long long> end = base.node_fin_flat;
+    for (auto d : plan) {
+        const auto& g = in.tasks[d.id];
+        int j = g.node_off + d.v - 1;
+        gpu[j] = d.gpu;
+        end[j] = d.start_t + g.tau[d.v];
+    }
+    vector<vector<tuple<long long, long long, int>>> ev(in.K + 1);
+    auto add = [&](int k, long long a, long long b, long long m, int slots) {
+        if (b <= start) return;
+        ev[k].emplace_back(max(a, start), m, slots);
+        ev[k].emplace_back(b, -m, -slots);
+    };
+    for (int id = 1; id <= in.N; ++id) {
+        if ((id & 63) == 0 && process_cpu_ms() >= stop) return;
+        const auto& g = in.tasks[id];
+        int off = g.node_off - 1;
+        for (int v = 1; v <= g.n; ++v) {
+            int j = off + v;
+            long long s = end[j] - g.tau[v];
+            add(gpu[j], s, end[j], 0, 1);
+            for (int ei : g.in_e[v]) {
+                const auto& e = g.edges[ei];
+                int i = off + e.u;
+                long long a = end[i] - g.tau[e.u];
+                if (gpu[i] == gpu[j]) add(gpu[i], a, end[j], e.s, 0);
+                else {
+                    add(gpu[i], a, s + 1, e.s, 0);
+                    add(gpu[j], s, end[j], e.s, 0);
+                }
+            }
+        }
+    }
+    vector<GPUCalendar> cal(in.K + 1);
+    for (int k = 1; k <= in.K; ++k) {
+        if (process_cpu_ms() >= stop) return;
+        cal[k].init(in.M[k], in.B);
+        cal[k].build_from_events(ev[k]);
+    }
+    auto update = [&](int k, long long a, long long b, long long m, int slots) {
+        if (m || slots) cal[k].apply_profile({{a, b, m, slots}}, 0, 1);
+    };
+    sort(plan.begin(), plan.end(), [](const Decision& a, const Decision& b) { return a.start_t < b.start_t; });
+    int steps = 0;
+    vector<long long> finish(in.N + 1), first(in.N + 1);
+    for (int round = 0; round < 4; ++round) {
+        if (process_cpu_ms() >= stop) return;
+        if (round) {
+            // Delay within slack to free slots for earlier-finishing jobs.
+            // Track exclusive ends and preserve both max wait and all job ends.
+            for (int i = 1; i <= in.N; ++i) {
+                finish[i] = base.ts[i].max_end + 1;
+                first[i] = base.ts[i].first_start < 0 ? LLONG_MAX : base.ts[i].first_start;
+            }
+            for (const auto& d : plan) {
+                finish[d.id] = max(finish[d.id], d.start_t + in.tasks[d.id].tau[d.v]);
+                first[d.id] = min(first[d.id], d.start_t);
+            }
+            long long max_wait = base.cur_max_F;
+            for (int i = 1; i <= in.N; ++i)
+                max_wait = max(max_wait, first[i] - in.tasks[i].arrival);
+            sort(plan.begin(), plan.end(), [&](const Decision& a, const Decision& b) {
+                if (finish[a.id] != finish[b.id]) return finish[a.id] < finish[b.id];
+                if (a.id != b.id) return a.id < b.id;
+                const auto& g = in.tasks[a.id];
+                return g.blevel[a.v] > g.blevel[b.v];
+            });
+
+            // Reverse topological order. Only delay kernels with local
+            // inputs, so no other device needs to extend a tensor lifetime.
+            bool moved = false;
+            for (auto it = plan.rbegin(); it != plan.rend(); ++it) {
+                if ((++steps & 31) == 0 && process_cpu_ms() >= stop) return;
+                auto& d = *it;
+                const auto& g = in.tasks[d.id];
+                int v = d.v, k = d.gpu, off = g.node_off - 1;
+                if (g.in_e[v].size() + g.out_e[v].size() > 64) continue;
+                const long long old_end = end[off + v];
+                long long limit = finish[d.id];
+                if (d.start_t == first[d.id]) limit = min(limit, g.arrival + max_wait + g.tau[v]);
+                for (int ei : g.out_e[v]) {
+                    int w = g.edges[ei].v;
+                    limit = min(limit, end[off + w] - g.tau[w]);
+                }
+                if (limit <= old_end) continue;
+                for (int ei : g.in_e[v])
+                    if (gpu[off + g.edges[ei].u] != k) limit = old_end;
+                if (limit <= old_end) continue;
+                const auto& segs = cal[k].segs;
+                for (size_t j = cal[k].find_seg(old_end); j < segs.size() && segs[j].l < limit; ++j) {
+                    if (segs[j].slots >= in.B || segs[j].mem + g.in_mem[v] > in.M[k]) {
+                        limit = max(old_end, segs[j].l);
+                        break;
+                    }
+                }
+                if (limit <= old_end) continue;
+                long long s = limit - g.tau[v];
+                update(k, d.start_t, s, -g.out_mem[v], -1);
+                update(k, old_end, limit, g.in_mem[v], 1);
+                end[off + v] = limit;
+                d.start_t = s;
+                moved = true;
+            }
+            if (!moved) return;
+        }
+        for (auto& d : plan) {
+            if ((++steps & 31) == 0 && process_cpu_ms() >= stop) return;
+            const auto& g = in.tasks[d.id];
+            int v = d.v, k = d.gpu, off = g.node_off - 1;
+            long long old = d.start_t, t = old, lb = start, dur = g.tau[v];
+            if (g.in_e[v].size() + g.out_e[v].size() > 64) continue;
+            long long cost = g.out_mem[v];
+            for (int ei : g.in_e[v]) {
+                const auto& e = g.edges[ei];
+                lb = max(lb, end[off + e.u]);
+                if (gpu[off + e.u] != k) cost += e.s;
+            }
+            if (lb >= old) continue;
+            long long net = cost - g.in_mem[v];
+            long long right = old;
+            const auto& segs = cal[k].segs;
+            for (int j = (int)cal[k].find_seg(old - 1); j >= 0 && segs[j].r > lb; --j) {
+                const auto& seg = segs[j];
+                if (seg.mem + net > in.M[k]) break;
+                if (seg.mem + cost > in.M[k] || seg.slots >= in.B) right = seg.l;
+                else {
+                    long long left = max(lb, seg.l);
+                    if (right == old || right - left >= dur) t = left;
+                }
+            }
+            int dest = k;
+            // A different GPU can take over this vertex if it can hold all
+            // output tensors until their fixed consumers, including any
+            // cross-device handoff tick. Only its resource use can increase.
+            if (t > lb && in.K > 1) {
+                int checked = 0;
+                for (int stp = 1; stp < in.K && t > lb && checked < 12; ++stp) {
+                    int b = ((k - 1 + stp) % in.K) + 1;
+                    if (in.M[b] < g.out_mem[v] + g.in_mem[v]) continue;
+                    ++checked;
+                    long long till = 0;
+                    for (int ei : g.out_e[v]) {
+                        int w = g.edges[ei].v;
+                        till = max(till, end[off + w] - g.tau[w] + (gpu[off + w] != b));
+                    }
+                    // Conservative envelope for outgoing edges and all incoming
+                    // edges, including those already resident on this GPU.
+                    long long r = till ? till : t - 1 + dur;
+                    long long run_end = r;
+                    const auto& bs = cal[b].segs;
+                    for (int j = (int)cal[b].find_seg(r - 1); j >= 0 && bs[j].r > lb; --j) {
+                        const auto& seg = bs[j];
+                        if (seg.mem + g.out_mem[v] > in.M[b]) break;
+                        if (seg.mem + g.out_mem[v] + g.in_mem[v] > in.M[b] || seg.slots >= in.B)
+                            run_end = seg.l;
+                        else {
+                            long long left = max(seg.l, lb);
+                            if (left < t && run_end - left >= dur) {
+                                t = left;
+                                dest = b;
+                            }
+                        }
+                    }
+                }
+            }
+            if (t == old) continue;
+            if (dest == k) {
+                update(k, t, old, cost, 1);
+                update(k, t + dur, old + dur, -g.in_mem[v], -1);
+                for (int ei : g.in_e[v]) {
+                    const auto& e = g.edges[ei];
+                    int src = gpu[off + e.u];
+                    if (src != k) update(src, t + 1, old + 1, -e.s, 0);
+                }
+            } else {
+                update(k, old, old + dur, 0, -1);
+                update(dest, t, t + dur, 0, 1);
+                for (int ei : g.in_e[v]) {
+                    const auto& e = g.edges[ei];
+                    int src = gpu[off + e.u];
+                    long long before = old + (src == k ? dur : 1);
+                    long long after = t + (src == dest ? dur : 1);
+                    if (before > after) update(src, after, before, -e.s, 0);
+                    if (before < after) update(src, before, after, e.s, 0);
+                    if (src != k) update(k, old, old + dur, -e.s, 0);
+                    if (src != dest) update(dest, t, t + dur, e.s, 0);
+                }
+                for (int ei : g.out_e[v]) {
+                    const auto& e = g.edges[ei];
+                    int w = e.v, c = gpu[off + w];
+                    long long sw = end[off + w] - g.tau[w];
+                    update(k, old, sw + (c != k), -e.s, 0);
+                    update(dest, t, sw + (c != dest), e.s, 0);
+                }
+                d.gpu = gpu[off + v] = dest;
+            }
+
+            end[off + v] = t + dur;
+            d.start_t = t;
+        }
+    }
+}
+
+// Replay the candidate from the frozen online prefix. Only publish a
+// complete schedule that passes the original allocation and DAG checks.
+static void polish_calendar(const SchedulerState& base, long long start,
+                            vector<Decision>& best, long long& best_V) {
+    double begin = process_cpu_ms();
+    if (begin >= 760.0 || best.size() < 2) return;
+    auto candidate = best;
+    advance_kernels(base, start, candidate, min(786.0, begin + 40.0));
+    sort(candidate.begin(), candidate.end(), [](const Decision& a, const Decision& b) {
+        return a.start_t < b.start_t;
+    });
+    SchedulerState check;
+    check.copy_from(base);
+    check.offline_sorted_mode = true;
+    Policy p;
+    vector<Decision> replay;
+    replay.reserve(candidate.size());
+    long long now = -1;
+    for (const auto& d : candidate) {
+        if ((replay.size() & 255) == 0 && process_cpu_ms() >= 808.0) return;
+        if (d.start_t < start) return;
+        if (d.start_t != now) check.advance_to(now = d.start_t);
+        int j = base.inst->tasks[d.id].node_off + d.v - 1;
+        if (check.sched_gpu_flat[j] || check.rem_in_deg_flat[j] || check.running[d.gpu] >= base.B) return;
+        check.commit_launch(d.id, d.v, d.gpu, now, replay, p);
+        if (check.peak_mem[d.gpu] > base.inst->M[d.gpu]) return;
+    }
+    const long long value = check.cur_sum_D + check.cur_max_C + check.cur_max_F;
+    if (!check.rem_unfinished_cnt && value < best_V) {
+        best_V = value;
+        best.swap(replay);
+    }
+}
+
+// Balance normalized compute and memory time. Alternate between tighter
+// admission for long queues and more parallelism for narrow critical paths.
+static Policy balanced_policy(Policy p, int i) {
+    p.pri_mode = 7;
+    p.lam_mem = i % 3 == 0 ? 0.65 : (i % 3 == 1 ? 0.23 : 0.44);
+    p.w_cp = i % 4 == 2 ? 0.18 : 0.0;
+    p.w_peak_cp = 0.18;
+    p.active_bonus = i % 2 ? 0.48 : 0.78;
+    p.ws_oversub = i % 2 ? 1.32 : 1.75;
+    p.use_par_peak = p.dyn_par_ws = p.use_lp_ws = true;
+    p.slack_weight = i % 2 ? 10 : 4;
+    p.allow_small_home = p.allow_split = true;
+    p.aggressive_pin = false;
+    p.kernel_mode = 4;
+    p.inflight_w = 0.70;
+    p.lp_exec_mode = 1;
+    p.f_cap = 0;
+    p.gpu_fit_mode = i % 4 == 1 ? 1 : 0;
+    p.edf_beta = i >= 5 && i < 10 ? 1.15 : 0;
+    return p;
+}
+
 static vector<Decision> optimize_offline(const SchedulerState& base_state, long long start_launch_t,
                                          double budget_ms) {
     auto t0 = chrono::steady_clock::now();
@@ -3920,6 +4667,29 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
         portfolio.push_back({1, 1.0, 0.0, 0.45, 0.0, 0.30, 1.80, 0, false, 2.2, 0, 0.55, 1, 0, 0.75, true, false, false, het_gpus, 0.0, 2.0, false, false});
     }
 
+    // After a long arrival stream there may be time for only one full
+    // schedule. Give short jobs early deadlines while accounting for work
+    // already running. Keep the original alternatives for subsequent trials.
+    if (!mem_dom && budget_ms <= 90.0 && N > 35 && (inst->B >= 2 || inst->K >= 2)) {
+        Policy early;
+        if (avg_t_mem < 0.45 * avg_t_comp) {
+            early.pri_mode = 1;
+            early.w_mem = 0.0;
+            early.w_cp = 0.05;
+            early.w_peak_cp = 0.0;
+            early.active_bonus = 1.0;
+            early.ws_oversub = 1.50;
+            early.allow_small_home = het_gpus;
+            early.slack_weight = 10.0;
+        } else {
+            early = balanced_policy(portfolio.front(), 1);
+            early.active_bonus = 0.80;
+        }
+        early.inflight_w = 0.85;
+        early.edf_beta = 1.05;
+        portfolio.insert(portfolio.begin(), early);
+    }
+
     long long best_V = numeric_limits<long long>::max();
     double last_sim_ms = 0.25;
     int p2b_evals = 0;
@@ -3944,7 +4714,7 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
                            const vector<uint8_t>* fl = nullptr,
                            long long cutoff_V = numeric_limits<long long>::max()) -> long long {
         double ts0 = elapsed_ms();
-        sim.copy_from(base_state);
+        sim.copy_unfinished_from(base_state);
         double lim = (best_V < numeric_limits<long long>::max()) ? hard_cpu_cap : 0.0;
         long long res_v = sim.simulate_to_completion(start_launch_t, p, cur_decs, mult, pg, fl, cutoff_V, lim);
         if (res_v <= cutoff_V && res_v < numeric_limits<long long>::max()) last_sim_ms = max(0.06, elapsed_ms() - ts0);
@@ -4140,7 +4910,8 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
             }
         }
         if (K > 1) {
-            for (int fm = 0; fm <= 4; ++fm) {
+            int max_fm = het_gpus ? 5 : 4;
+            for (int fm = 0; fm <= max_fm; ++fm) {
                 if (fm != best_pol.gpu_fit_mode) {
                     Policy p = best_pol; p.gpu_fit_mode = fm; try_pol(p);
                 }
@@ -4175,6 +4946,9 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
         }
         {
             Policy p = best_pol; p.jit_mem = !p.jit_mem; try_pol(p);
+        }
+        if (mem_dom && K > 1 && K <= 32) {
+            Policy p = best_pol; p.use_temp_prof = !p.use_temp_prof; try_pol(p);
         }
         if (best_pol.ws_oversub > 0.0 && elapsed_ms() < budget_ms * 0.775) {
             double bw = best_pol.ws_oversub;
@@ -4308,6 +5082,138 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
         }
     }
 
+    // A late handoff can exhaust the main search after a single trial.
+    // Spend only unused CPU time on alternative admission and deadline
+    // schedules. Keep all speculative changes in the simulator.
+    auto try_reserve = [&]() {
+        if (best_decs.size() < 35 || avg_t_mem < 0.08 * avg_t_comp || inst->B < 2) return;
+        const double until = min(743.0, process_cpu_ms() + 105.0);
+        if (process_cpu_ms() >= until) return;
+        Policy seed = best_pol;
+        auto accept = [&](long long v, const Policy& p) {
+            if (v >= best_V || sim.scheduled_total != inst->total_kernels_arrived) return;
+            best_V = v;
+            best_sumD = sim.cur_sum_D;
+            best_maxC = sim.cur_max_C;
+            best_maxF = sim.cur_max_F;
+            best_argC = sim.argmax_C;
+            best_argF = sim.argmax_F;
+            best_pol = p;
+            seed = p;
+            best_decs.swap(cur_decs);
+        };
+        if (mem_dom && best_pol.pri_mode == 7) {
+            struct MCfg { double ab, ws, lam; int lm; bool ulp, nb; int fit; };
+            static const MCfg mcfgs[] = {
+                {0.02, -1.0, -1.0, 1, true,  false, -1},
+                {-1.0, -1.0, -1.0, 1, false, false, -1},
+                {0.02, -1.0, 0.95, 1, true,  false, -1},
+                {0.02, -1.0, -1.0, 1, true,  false,  3},
+                {-1.0, 1.30, -1.0, 1, true,  true,  -1},
+            };
+            for (const auto& mc : mcfgs) {
+                if (process_cpu_ms() >= until) break;
+                Policy p = best_pol;
+                if (mc.ab >= 0.0) p.active_bonus = mc.ab;
+                if (mc.ws >= 0.0) p.ws_oversub = mc.ws;
+                if (mc.lam >= 0.0) p.lam_mem = mc.lam;
+                p.lp_exec_mode = inst->all_trees ? 0 : mc.lm;
+                p.use_lp_ws = inst->all_trees ? false : mc.ulp;
+                p.no_banker = mc.nb;
+                if (mc.fit >= 0) p.gpu_fit_mode = mc.fit;
+                sim.copy_unfinished_from(base_state);
+                long long v = sim.simulate_to_completion(start_launch_t, p, cur_decs, nullptr,
+                                                         nullptr, nullptr, best_V - 1, until);
+                accept(v, p);
+            }
+            if (K > 1 && K <= 32 && process_cpu_ms() < until) {
+                Policy p = seed;
+                p.use_temp_prof = !p.use_temp_prof;
+                sim.copy_unfinished_from(base_state);
+                long long v = sim.simulate_to_completion(start_launch_t, p, cur_decs, nullptr,
+                                                         nullptr, nullptr, best_V - 1, until);
+                accept(v, p);
+            }
+        }
+        for (int i : {2, 1, 0, 4, 8, 6, 5, 3, 7, 9, 10, 11}) {
+            if (process_cpu_ms() >= until) break;
+            Policy p = i ? balanced_policy(best_pol, i) : best_pol;
+            p.no_banker = i % 4 != 1;
+            sim.copy_unfinished_from(base_state);
+            long long v = sim.simulate_to_completion(start_launch_t, p, cur_decs, nullptr,
+                                                     nullptr, nullptr, best_V - 1, until);
+            accept(v, p);
+        }
+        // Refine the actual finishing order, including work that was
+        // already running when the last arrival was received.
+        if (process_cpu_ms() >= until) return;
+        vector<long long> target(N + 1);
+        for (int i = 0; i < 6 && process_cpu_ms() < until; ++i) {
+            Policy p = i < 2 ? seed : balanced_policy(best_pol, i % 2 + 1);
+            p.no_banker = i % 3 != 2;
+            if (i == 0 || i == 2 || i == 4) {
+                for (int j = 1; j <= N; ++j) target[j] = base_state.ts[j].max_end;
+                for (const auto& d : best_decs) {
+                    long long end = d.start_t + inst->tasks[d.id].tau[d.v] - 1;
+                    target[d.id] = max(target[d.id], end);
+                }
+            }
+            sim.copy_unfinished_from(base_state);
+            long long v = sim.simulate_edf(start_launch_t, p, target, i < 4 ? 1.0 : 0.85,
+                                            cur_decs, nullptr, LLONG_MAX, until);
+            if (v == LLONG_MAX) {
+                ++i;
+                continue;
+            }
+            accept(v, p);
+            for (int j = 1; j <= N; ++j) target[j] = sim.ts[j].max_end;
+        }
+    };
+
+    auto finish_schedule = [&]() {
+        try_reserve();
+        // The main deadline search is skipped on short budgets. Reuse the
+        // best complete schedule to seed a short replay if CPU time remains.
+        if (budget_ms < 200.0 && !mem_dom && best_decs.size() >= 40) {
+            const double now = process_cpu_ms();
+            if (now < 775.0)
+                refine_static_deadlines(base_state, start_launch_t, min(786.0, now + 22.0),
+                                        best_V, best_decs, &best_pol);
+        }
+        if (budget_ms > 50 && total_e_arrived <= 150000)
+            polish_calendar(base_state, start_launch_t, best_decs, best_V);
+
+        // Rebuild deadlines from the incumbent after calendar compaction.
+        // Try relaxed workspace reservations with exact slot and memory checks.
+        // Discard any stalled, partial or non-improving replay.
+        if (mem_dom || N <= 35 || (inst->B <= 1 && inst->K <= 1) || best_decs.size() < 40) return;
+        const double now = process_cpu_ms();
+        if (now >= 812.0) return;
+        const double stop = min(822.0, now + 24.0);
+        vector<long long> target(N + 1);
+        for (int i = 0; i < 2 && process_cpu_ms() < stop; ++i) {
+            for (int id = 1; id <= N; ++id) target[id] = base_state.ts[id].max_end;
+            for (const auto& d : best_decs)
+                target[d.id] = max(target[d.id], d.start_t + inst->tasks[d.id].tau[d.v] - 1);
+            Policy ed = best_pol;
+            ed.no_banker = true;
+            ed.f_cap = 0;
+            ed.allow_split = ed.allow_small_home = true;
+            ed.aggressive_pin = i == 1;
+            ed.ws_oversub = 0;
+            ed.gpu_fit_mode = i;
+            sim.copy_unfinished_from(base_state);
+            const long long value = sim.simulate_edf(start_launch_t, ed, target, i == 1 ? 0.90 : 1.0,
+                                                      cur_decs, nullptr, best_V - 1, stop);
+            if (value < best_V && sim.scheduled_total == inst->total_kernels_arrived) {
+                best_decs.swap(cur_decs);
+                best_V = value;
+            }
+        }
+        if (process_cpu_ms() < stop)
+            refine_static_deadlines(base_state, start_launch_t, stop, best_V, best_decs, &best_pol);
+    };
+
     vector<int> rem_ids;
     rem_ids.reserve(N);
     for (int id = 1; id <= N; ++id) {
@@ -4317,6 +5223,7 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
         if (mem_dom && budget_ms >= 30.0 && process_cpu_ms() < min(740.0, hard_cpu_cap)) {
             compact_calendar_pass1(base_state, start_launch_t, best_decs, best_V, 16.0, min(770.0, hard_cpu_cap + 18.0));
         }
+        finish_schedule();
         return best_decs;
     }
 
@@ -4429,7 +5336,7 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
             auto eval_edf = [&](const Policy& p, const vector<long long>& D_in, double al,
                                 const vector<int>* pg, long long cut) -> long long {
                 double ts0 = elapsed_ms();
-                sim.copy_from(base_state);
+                sim.copy_unfinished_from(base_state);
                 long long V = sim.simulate_edf(start_launch_t, p, D_in, al, cur_decs, pg, cut, hard_cpu_cap);
                 if (V <= cut && V < numeric_limits<long long>::max()) {
                     edf_sim_ms = max(0.06, elapsed_ms() - ts0);
@@ -4947,7 +5854,7 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
                 p.ws_oversub = max(0.85, bw * mul);
                 long long V;
                 if (edf_won) {
-                    sim.copy_from(base_state);
+                    sim.copy_unfinished_from(base_state);
                     V = sim.simulate_edf(start_launch_t, p, best_D, best_alpha, cur_decs, &best_pref_gpu, best_V - 1, hard_cpu_cap);
                 } else {
                     V = eval_policy(p, &best_mult, &best_pref_gpu, fl_ptr, best_V - 1);
@@ -4971,7 +5878,7 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
                 p.f_mem_cap = 0.85;
                 long long V;
                 if (edf_won) {
-                    sim.copy_from(base_state);
+                    sim.copy_unfinished_from(base_state);
                     V = sim.simulate_edf(start_launch_t, p, best_D, best_alpha, cur_decs, &best_pref_gpu, best_V - 1, hard_cpu_cap);
                 } else {
                     V = eval_policy(p, &best_mult, &best_pref_gpu, fl_ptr, best_V - 1);
@@ -4991,6 +5898,42 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
     if (mem_dom && budget_ms >= 30.0 && process_cpu_ms() < min(740.0, hard_cpu_cap)) {
         compact_calendar_pass1(base_state, start_launch_t, best_decs, best_V, 16.0, min(770.0, hard_cpu_cap + 18.0));
     }
+    // Probe heterogeneous placements with the remaining time. Only a
+    // completed simulation beating the incumbent can replace the schedule.
+    if (het_gpus && budget_ms >= 150 && avg_t_mem > 0.45 * avg_t_comp) {
+        const auto cap = min(735.0, process_cpu_ms() + 90.0);
+        for (int mode = 0; mode < 6 && process_cpu_ms() < cap; ++mode) {
+            Policy p = best_pol;
+            p.gpu_fit_mode = 5;
+            p.aggressive_pin = false;
+            p.allow_split = true;
+            p.allow_small_home = true;
+            if (mode >= 1) {
+                p.pri_mode = 7;
+                p.w_cp = 0;
+                p.w_peak_cp = 0.25;
+                p.lam_mem = mode % 2 ? 0.55 : 0.30;
+                p.slack_weight = mode <= 2 ? 6 : 1.5;
+                p.active_bonus = mode <= 2 ? 0.45 : 0.70;
+                p.ws_oversub = mode <= 2 ? 1.5 : 2.0;
+                p.edf_beta = mode == 5 ? 1.10 : 0;
+            }
+            sim.copy_unfinished_from(base_state);
+            long long v = sim.simulate_to_completion(start_launch_t, p, cur_decs, nullptr, nullptr, nullptr, best_V - 1, cap);
+            if (v < best_V) {
+                best_V = v;
+                best_pol = p;
+                best_decs.swap(cur_decs);
+            }
+        }
+    }
+    const double refine_start = process_cpu_ms();
+    if (budget_ms >= 150 && refine_start < 710.0 && !mem_dom && best_decs.size() >= 40) {
+        refine_static_deadlines(base_state, start_launch_t, min(745.0, refine_start + 170.0),
+                                best_V, best_decs, &best_pol);
+    }
+
+    finish_schedule();
     (void)best_sumD;
     (void)best_argF;
     return best_decs;
@@ -5000,7 +5943,7 @@ static vector<Decision> optimize_offline(const SchedulerState& base_state, long 
 // Online Self-Calibrating Mini-Lookahead (discovers best policy for live workload!)
 // ============================================================================
 static Policy calibrate_online_policy(const SchedulerState& state, long long launch_t,
-                                      const Policy& cur_pol, bool het_gpus, double budget_ms) {
+                                      const Policy& cur_pol, bool het_gpus, double budget_ms, bool mixed) {
     auto t0 = chrono::steady_clock::now();
     auto elapsed_ms = [&]() -> double {
         return chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
@@ -5017,6 +5960,25 @@ static Policy calibrate_online_policy(const SchedulerState& state, long long lau
         pcl.edf_beta = (cur_pol.edf_beta > 0.0) ? 0.0 : 1.10;
         cands.push_back(pcl);
     }
+    if (mixed) {
+        Policy cp = {1, 1.0, 0.0, 0.05, 0.0, 0.75, 1.75, 0, false, 2.2, 0, 0.55, 1, 0, 0.72, true, false, false, true, 0.0, 2.5, false, false};
+        cp.inflight_w = 0.8;
+        cp.edf_beta = 1.10;
+        cands.push_back(cp);
+        Policy pm = {7, 0.05, 1.0, 0.0, 0.25, 0.40, 1.25, 0, false, 2.2, 0, 0.55, 0, 4, 0.60, true, true, true, false, 0.0, 12.0, false, true};
+        pm.lam_mem = 0.65;
+        pm.lp_exec_mode = 1;
+        pm.use_lp_ws = true;
+        cands.push_back(pm);
+        pm.gpu_fit_mode = 1;
+        pm.ws_oversub = 1.6;
+        pm.allow_small_home = true;
+        pm.aggressive_pin = false;
+        pm.lam_mem = 0.35;
+        cands.push_back(pm);
+        cands.push_back(balanced_policy(pm, 2));
+        cands.push_back(balanced_policy(pm, 1));
+    }
     if (ratio > 1.05) {
         cands.push_back({2, 1.0, 1.0, 0.05, 0.0, 0.30, 1.35, 0, false, 2.2, cur_pol.f_cap, cur_pol.f_mem_cap, 0, 4, 0.62, true, false, true, het_gpus, 0.0, 1.0, false, false, 0.0, 0, 0.5});
         {
@@ -5025,6 +5987,9 @@ static Policy calibrate_online_policy(const SchedulerState& state, long long lau
             p7.lp_exec_mode = inst->all_trees ? 0 : 2;
             p7.use_lp_ws = !inst->all_trees;
             cands.push_back(p7);
+            if (inst->K > 1 && inst->K <= 32) {
+                Policy p7t = p7; p7t.use_temp_prof = true; cands.push_back(p7t);
+            }
         }
         cands.push_back({4, 0.05, 1.0, 0.02, 0.55, 0.20, 1.15, 0, false, 2.2, cur_pol.f_cap, cur_pol.f_mem_cap, 3, 4, 0.60, true, true, true, false, 0.0, 0.0, false, true});
         cands.push_back({0, 0.05, 1.0, 0.02, 0.05, 0.20, 1.00, 0, false, 2.2, cur_pol.f_cap, cur_pol.f_mem_cap, 3, 1, 0.60, false, true, true, false, 0.0, 0.0, false, true});
@@ -5057,7 +6022,7 @@ static Policy calibrate_online_policy(const SchedulerState& state, long long lau
     double cal_hard_cpu = min(620.0, process_cpu_ms() + budget_ms + 8.0);
     for (size_t i = 0; i < cands.size(); ++i) {
         if (i > 0 && (elapsed_ms() > budget_ms || process_cpu_ms() >= cal_hard_cpu)) break;
-        sim.copy_from(state);
+        sim.copy_unfinished_from(state);
         long long V = sim.simulate_to_completion(launch_t, cands[i], tmp_decs, nullptr, nullptr, nullptr,
                                                  numeric_limits<long long>::max(), cal_hard_cpu);
         if (V == numeric_limits<long long>::max()) break;
@@ -5065,6 +6030,17 @@ static Policy calibrate_online_policy(const SchedulerState& state, long long lau
         long long obj = use_full_V
             ? (fut_D + max(0LL, sim.cur_max_C - state.cur_max_C) + max(0LL, sim.cur_max_F - state.cur_max_F))
             : fut_D;
+        if (mixed) {
+            // Each edge contributes bytes * (consumer start - producer start).
+            // Execution times and the frozen prefix are constant across trials.
+            // Ignore the one-tick copy penalty in this ranking heuristic.
+            double area = 0;
+            for (const auto& d : tmp_decs) {
+                const auto& g = inst->tasks[d.id];
+                area += (double)(d.start_t - launch_t) * (g.in_mem[d.v] - g.out_mem[d.v]);
+            }
+            obj += (long long)(0.5 * area * inst->inv_sum_M * state.rem_unfinished_cnt);
+        }
         if (i == 0) {
             base_obj = obj;
             best_obj = obj;
@@ -5078,9 +6054,251 @@ static Policy calibrate_online_policy(const SchedulerState& state, long long lau
 }
 
 // ============================================================================
+// Replan when new jobs arrive. Only commit the current tick, so future
+// arrivals can still interrupt a long job. All trials keep Banker enabled.
+struct OnlinePlan {
+    SchedulerState sim;
+    vector<Decision> plan, trial;
+    vector<long long> D;
+    size_t pos = 0;
+    double spent = 0;
+    long long cluster_start = 0, last_arrival = -1;
+    int cluster_base = 0, prev_count = 0, grouped_ticks = 0;
+    bool separated = false;
+    bool pending = false;
+    int burst_end = 0;
+    Policy leader;
+    double recent_gain = 0;
+    double sum_sq = 0;
+    int max_nodes = 0;
+
+    bool burst(const Instance& in) const {
+        return burst_end > 0 && in.arrived_tasks <= burst_end;
+    }
+
+    void observe(const TaskGraph& g) {
+        sum_sq += (double)g.total_work * g.total_work;
+        max_nodes = max(max_nodes, g.n);
+    }
+
+    vector<pair<double, int>> shortlist;
+
+    bool dispatch(SchedulerState& state, long long t, const Policy& pol,
+                  bool arrived, vector<Decision>& out) {
+        const Instance& in = *state.inst;
+        // A burst can invalidate several expensive forecasts in a row.
+        // Use regular dispatch during the burst and replan at its first lull.
+        const long long mean = in.sum_work_arrived / max(1LL, (long long)in.total_kernels_arrived);
+        const long long gap = max(2LL, mean / 8);
+        if (arrived) {
+            plan.clear();
+            if (last_arrival < 0 || t - last_arrival > gap) {
+                separated = last_arrival < 0 || t - last_arrival > mean;
+                cluster_start = t;
+                cluster_base = prev_count;
+                grouped_ticks = 0;
+            }
+            if (in.arrived_tasks - prev_count > 1) ++grouped_ticks;
+            prev_count = in.arrived_tasks;
+            last_arrival = t;
+            // Several multi-job ticks distinguish clusters from steady traffic
+            // and from a batch delivered in a single tick.
+            const bool dense = grouped_ticks >= 2 && prev_count - cluster_base >= 8;
+            pending = separated && (burst(in) || dense) && mean >= 12 &&
+                      t - cluster_start <= mean && in.N > 35;
+            // Expire the burst forecast if the stream switches to
+            // isolated arrivals. Only a new dense group can extend it.
+            if (pending && dense) burst_end = in.arrived_tasks + max(45, in.N / 4);
+        }
+        if (pending && t - last_arrival <= gap) return false;
+        pending = false;
+        if (plan.empty()) {
+            const double mem_load = in.sum_mem_area_arrived * in.inv_sum_M;
+            const double compute_load = in.sum_work_arrived * in.inv_KB;
+            const bool memory = mem_load > 0.95 * compute_load;
+            const bool memory_bound = mem_load > 1.85 * compute_load;
+            // Replanning a long tail is useful when compute dominates
+            // but live tensors can still block short arrivals. Use a
+            // shorter search so later arrivals get a share of the budget.
+            const bool varied = sum_sq * in.arrived_tasks >
+                1.80 * (double)in.sum_work_arrived * in.sum_work_arrived;
+            if (memory && in.K >= 3 && state.active_count >= in.K &&
+                accumulate(state.cur_L_gpu.begin(), state.cur_L_gpu.end(), 0LL) > 0.80 * in.sum_M)
+                return false;
+            if (varied && (in.K == 1 || compute_load > 10.0 * t ||
+                           mem_load < 0.25 * compute_load || mem_load > 0.62 * compute_load)) return false;
+            const double progress = (double)in.arrived_tasks / in.N;
+            double allowance = 185.0;
+            if (varied) allowance = 15.0 + 240.0 * progress;
+            else if (memory && mem_load > 0.90 * t)
+                allowance = 25.0 + 240.0 * progress;
+            else if (burst(in)) allowance = 25.0 + 185.0 * progress;
+            else if (in.K == 1 || memory || in.N > 600)
+                allowance = 20.0 + 155.0 * progress;
+            if (!state.free_slot_mask || state.rem_unfinished_cnt < 3 ||
+                in.N <= 35 || in.arrived_tasks < 6 || max_nodes > 160 ||
+                in.N > 1600 || spent > allowance) return false;
+            double begin = process_cpu_ms();
+            if (begin > 400.0) return false;
+            // Keep about one waiting job per GPU under memory pressure.
+            // Use the same shortlist for every trial and retain all live jobs.
+            const int keep = max(2, min(16, in.K));
+            const int omit = memory ? max(0, (int)state.waiting_tasks.size() - keep) : 0;
+            long long omitted_nodes = 0;
+            const long long total_nodes = in.total_kernels_arrived - state.scheduled_total;
+            if (omit > 0) {
+                shortlist.clear();
+                for (int id : state.waiting_tasks)
+                    shortlist.emplace_back(state.task_priority(id, pol), id);
+                nth_element(shortlist.begin(), shortlist.begin() + keep, shortlist.end());
+                for (size_t j = keep; j < shortlist.size(); ++j)
+                    omitted_nodes += in.tasks[shortlist[j].second].n;
+            }
+            const long long rem_sim_nodes = total_nodes - omitted_nodes;
+            const bool pref_fallback = (memory && in.K >= 16 && rem_sim_nodes > 3500 && rem_sim_nodes <= 12000);
+            if (rem_sim_nodes > 3500 && !pref_fallback) return false;
+            // A batch plan typically survives longer than one tick.
+            // Try three extra resource weights and refine each with EDF.
+            const bool batch = burst(in) || (prev_count - cluster_base >= 8 && t == cluster_start);
+            const double cap = begin + (batch ? 15.0 : 10.0);
+            long long best = LLONG_MAX, standard = LLONG_MAX;
+            Policy winner = pol;
+            pos = 0;
+            Policy p = pol;
+            bool skip_i2 = false;
+            // In a steady memory-bound stream, try the current policy,
+            // two admission limits and an EDF replay of the looser limit.
+            const int use_pref = pref_fallback ? 240 : 0;
+            const int passes = varied ? 3 : batch ? 15 : memory ? 4 : 6;
+            for (int i = 0; i < passes; ++i) {
+                if (process_cpu_ms() >= cap) break;
+                sim.copy_unfinished_from(state);
+                if (omit > 0) {
+                    sim.waiting_tasks.resize(keep);
+                    for (int j = 0; j < keep; ++j) sim.waiting_tasks[j] = shortlist[j].second;
+                    // Both simulators stop at total_kernels_arrived.
+                    // Offset only the copy's counter by the excluded work.
+                    sim.scheduled_total += omitted_nodes;
+                    sim.rem_unfinished_cnt -= omit;
+                }
+                long long val;
+                // Compare tighter and looser memory limits, higher compute weight
+                // and best-fit placement. Pass 3 uses previous completions for EDF.
+                if (i >= 6) {
+                    if (i % 3 == 0) {
+                        p = balanced_policy(pol, i == 6 ? 2 : (i == 9 ? 1 : 8));
+                        val = sim.simulate_to_completion(t, p, trial, nullptr, nullptr, nullptr, LLONG_MAX, cap, use_pref);
+                    } else {
+                        val = sim.simulate_edf(t, p, D, i % 3 == 1 ? 1.0 : 0.90, trial, nullptr, LLONG_MAX, cap, use_pref);
+                    }
+                } else if (memory && i != 0 && i != 3) {
+                    p = pol;
+                    p.f_cap = 0;
+                    p.pri_mode = 7;
+                    p.lam_mem = i == 4 ? 0.35 : 0.85;
+                    p.w_cp = 0.0;
+                    p.w_peak_cp = 0.2;
+                    p.ws_oversub = i == 1 ? 1.12 : i == 2 ? 1.55 : 1.3;
+                    p.gpu_fit_mode = i == 5 ? 3 : 0;
+                    p.kernel_mode = 4;
+                    p.use_par_peak = p.dyn_par_ws = p.use_lp_ws = true;
+                    p.lp_exec_mode = 1;
+                    p.slack_weight = i == 5 ? 0 : 18;
+                    p.active_bonus = 0.35;
+                    p.edf_beta = i == 2 ? 1.10 : 0.0;
+                    val = sim.simulate_to_completion(t, p, trial, nullptr, nullptr, nullptr, LLONG_MAX, cap, use_pref);
+                } else if (i == 0 || i == 4) {
+                    if (i == 4) {
+                        p.pri_mode = 1;
+                        p.w_cp = 0.05;
+                        p.active_bonus = 0.95;
+                        p.slack_weight = 3;
+                        p.edf_beta = 1.10;
+                    }
+                    val = sim.simulate_to_completion(t, p, trial, nullptr, nullptr, nullptr, LLONG_MAX, cap, use_pref);
+                } else {
+                    if (i == 2 && skip_i2) continue;
+                    p.f_cap = 0;
+                    val = sim.simulate_edf(t, p, D, i == 3 ? 0.85 : 1.0, trial, nullptr, LLONG_MAX, cap, use_pref);
+                }
+                if (val == LLONG_MAX) break;
+                D.resize(in.N + 1);
+                bool d_same = (i == 1 && use_pref == 0);
+                if (use_pref == 0) {
+                    for (int id : state.live_tasks) { long long nv = sim.ts[id].max_end; if (d_same && D[id] != nv) d_same = false; D[id] = nv; }
+                    for (int id : state.waiting_tasks) { long long nv = sim.ts[id].max_end; if (d_same && D[id] != nv) d_same = false; D[id] = nv; }
+                    val = sim.cur_sum_D;
+                } else {
+                    long long t_end = trial.empty() ? t : trial.back().start_t;
+                    for (int id : state.live_tasks)
+                        D[id] = (sim.ts[id].state == 3) ? sim.ts[id].max_end : max(sim.ts[id].proj_sink, t_end + (long long)(sim.ts[id].rem_mem_area * in.inv_sum_M) + in.tasks[id].cp_len / 2);
+                    for (int id : state.waiting_tasks)
+                        D[id] = (sim.ts[id].state == 3) ? sim.ts[id].max_end : max(t_end + in.tasks[id].cp_len, t_end + (long long)(sim.ts[id].rem_mem_area * in.inv_sum_M));
+                }
+                if (memory) {
+                    // Rank by the integral of live bytes over the next
+                    // few kernel durations. Each launch consumes inputs
+                    // and produces outputs. The initial live set is fixed.
+                    double area = 0;
+                    for (const auto& d : trial) {
+                        const auto& g = in.tasks[d.id];
+                        area += (double)min(d.start_t - t, 6 * mean) * (g.in_mem[d.v] - g.out_mem[d.v]);
+                    }
+                    val += (long long)(0.6 * area * (state.rem_unfinished_cnt - omit) * in.inv_sum_M);
+                }
+                // Penalize long drain times when future arrivals have
+                // little room to bypass the current backlog.
+                if (in.K == 1 && !memory_bound) {
+                    val += (long long)(0.35 * (state.rem_unfinished_cnt - omit) * (sim.cur_max_C - t));
+                }
+                skip_i2 = d_same;
+                if (val < best) {
+                    best = val;
+                    winner = p;
+                    if (i == 0) standard = val;
+                    plan.swap(trial);
+                }
+            }
+            // Remember which policy reduced flow time on compute-heavy
+            // queues. Discount older results as the backlog changes.
+            if (standard != LLONG_MAX && !varied && mem_load < 0.65 * compute_load) {
+                const double improve = (standard - best) / max(1.0, (double)(standard - state.cur_sum_D));
+                recent_gain *= 0.88;
+                if (improve > 0.002 && improve >= recent_gain) {
+                    recent_gain = improve;
+                    leader = winner;
+                }
+            }
+            spent += process_cpu_ms() - begin;
+            // Reconsider all waiting jobs promptly, even without arrivals.
+            if (omit > 0 || use_pref > 0) {
+                long long keep_t = t + max(2LL, mean / 2);
+                while (plan.size() > 1 && plan.back().start_t > keep_t) plan.pop_back();
+            }
+            if (plan.empty()) return false;
+        }
+        while (pos < plan.size() && plan[pos].start_t == t) {
+            const Decision& d = plan[pos++];
+            auto& st = state.ts[d.id];
+            int ri = st.ready_beg;
+            while (ri < st.ready_end && state.ready_flat[ri] != d.v) ++ri;
+            if (ri == st.ready_end) {
+                plan.clear();
+                return !out.empty();
+            }
+            state.ready_flat[ri] = state.ready_flat[--st.ready_end];
+            state.commit_launch(d.id, d.v, d.gpu, t, out, pol);
+        }
+        if (pos == plan.size()) plan.clear();
+        return true;
+    }
+};
+
+// ============================================================================
 // Main Interactive Loop
 // ============================================================================
 int main() {
+    OnlinePlan planner;
     FastIO io;
     Instance inst;
     if (!io.read_int(inst.N)) return 0;
@@ -5145,6 +6363,7 @@ int main() {
     int n_in;
     long long next_ev = numeric_limits<long long>::max();
     bool has_pending_work = false;
+    int next_tune = 0;
     bool online_calibrated = false;
     bool online_lp_enabled = false;
     int cal_stage = 0;
@@ -5203,6 +6422,7 @@ int main() {
             inst.sum_mem_area_arrived += (double)tg.mem_area;
             inst.sum_cp_arrived += tg.cp_len;
             inst.sum_peak_arrived += tg.seq_peak;
+            planner.observe(tg);
             state.add_arrived_task(id);
             has_pending_work = true;
         }
@@ -5309,6 +6529,19 @@ int main() {
             }
         }
 
+        // The first calibration can finish before memory pressure becomes
+        // apparent. Build the profiles for jobs already in flight as well.
+        if (!online_lp_enabled && !inst.all_trees && n_in > 0 && inst.arrived_tasks >= 12 &&
+            inst.N > 35 && inst.B > 1 && inst.sum_mem_area_arrived * inst.inv_sum_M >
+            0.46 * inst.sum_work_arrived * inst.inv_KB && process_cpu_ms() < 320) {
+            online_lp_enabled = true;
+            for (int id : state.waiting_tasks)
+                if (inst.tasks[id].n <= 160) inst.tasks[id].ensure_lp();
+            for (int id : state.live_tasks)
+                if (inst.tasks[id].n <= 160) inst.tasks[id].ensure_lp();
+            state.online_idx_valid = false;
+        }
+
         // Adaptive online anti-starvation F_cap
         if (inst.arrived_tasks > 0) {
             long long avg_cp = max(10LL, inst.sum_cp_arrived / inst.arrived_tasks);
@@ -5327,30 +6560,98 @@ int main() {
             }
         }
 
-        // Online self-calibrating mini-lookahead on real backlog (strict <= 28ms total budget!)
-        if (online_cal_ms < 25.0) {
+        // A dormant job pins its root tensors until the rest can be
+        // admitted. For small GPU pools, high memory pressure and mixed
+        // job sizes, this can stall the whole backlog. Offline search
+        // can still test prewarming against the exact final objective.
+        if (inst.N > 35 && (inst.K <= 2 ||
+            inst.sum_mem_area_arrived * inst.inv_sum_M > 0.65 * inst.sum_work_arrived * inst.inv_KB ||
+            planner.sum_sq * inst.arrived_tasks > 1.8 * (double)inst.sum_work_arrived * inst.sum_work_arrived)) {
+            online_pol.f_cap = 0;
+        }
+
+        // Roots occupy memory until the job runs. Limit dormant tensors
+        // when a sustained queue already consumes most of the device pool.
+        if (online_pol.f_cap && inst.N > 35 && inst.arrived_tasks >= 8) {
+            long long held = accumulate(state.cur_L_gpu.begin(), state.cur_L_gpu.end(), 0LL);
+            if (held * 2 > inst.sum_M || (int)state.live_tasks.size() - state.active_count >= inst.K)
+                online_pol.f_cap = 0;
+        }
+
+        // Spend extra calibration time only when both resources are under pressure.
+        if (online_cal_ms < 80.0) {
             size_t backlog = state.waiting_tasks.size() + state.live_tasks.size();
             double tc = (double)inst.sum_work_arrived * inst.inv_KB;
             double tm = (double)inst.sum_mem_area_arrived * inst.inv_sum_M;
             double ratio = tm / max(1e-6, tc);
             size_t min_bl = (inst.N <= 35) ? 4 : (ratio > 1.05 ? 6 : 12);
+            const bool mixed = inst.N > 35 && ratio > (inst.K * inst.B <= 28 ? 0.19 : 0.52) && ratio < 1.85 &&
+                tc > 0.70 * t && planner.sum_sq * inst.arrived_tasks <=
+                1.80 * (double)inst.sum_work_arrived * inst.sum_work_arrived;
             bool trigger = (cal_stage == 0 && inst.arrived_tasks >= cal_t1 && backlog >= min_bl) ||
                            (cal_stage == 1 && inst.arrived_tasks >= cal_t2 && backlog >= min_bl + 4);
-            if (trigger && process_cpu_ms() < 520.0) {
+            if (cal_stage > 0 && inst.arrived_tasks >= next_tune && backlog >= min_bl && mixed)
+                trigger = true;
+            // Calibrate on the backlog after the burst, once it stabilizes.
+            if (planner.burst(inst) && (n_in || t - planner.last_arrival <= 5)) trigger = false;
+            if (trigger && process_cpu_ms() < (mixed ? 435.0 : 520.0)) {
                 auto ct0 = chrono::steady_clock::now();
-                double rem_b = min(14.0, 28.0 - online_cal_ms);
-                online_pol = calibrate_online_policy(state, t + 1, online_pol, het_gpus, rem_b);
+                double rem_b = min(14.0, 84.0 - online_cal_ms);
+                next_tune = inst.arrived_tasks + max(10, inst.N / 11);
+                online_pol = calibrate_online_policy(state, t + 1, online_pol, het_gpus, rem_b, mixed);
                 online_cal_ms += chrono::duration<double, milli>(chrono::steady_clock::now() - ct0).count();
                 online_calibrated = true;
                 cal_stage++;
             }
         }
-        state.track_par_ws = online_pol.use_par_peak;
+        // When a few jobs dominate total work on a small pool, avoid
+        // pinning roots or favoring long running jobs over short arrivals.
+        Policy dispatch_pol = online_pol;
+        if (inst.N > 35 && inst.K <= 4 && inst.arrived_tasks >= 8 &&
+            inst.sum_work_arrived * inst.inv_KB < 12.0 * t &&
+            planner.sum_sq * inst.arrived_tasks > 2.85 * (double)inst.sum_work_arrived * inst.sum_work_arrived) {
+            dispatch_pol = balanced_policy(online_pol, 1);
+            dispatch_pol.lam_mem = 0.30;
+            dispatch_pol.active_bonus = 0.78;
+            dispatch_pol.slack_weight = 4;
+            dispatch_pol.edf_beta = 1.05;
+        }
+        state.track_par_ws = dispatch_pol.use_par_peak;
 
         long long launch_t = t + 1;
         state.advance_to(launch_t);
         step_decs.clear();
-        state.dispatch_at(launch_t, online_pol, step_decs);
+        if (!planner.dispatch(state, launch_t, dispatch_pol, n_in > 0, step_decs)) {
+            if (inst.sum_mem_area_arrived * inst.inv_sum_M < 0.65 * inst.sum_work_arrived * inst.inv_KB &&
+                planner.recent_gain > 0.002 &&
+                planner.sum_sq * inst.arrived_tasks <= 1.8 * (double)inst.sum_work_arrived * inst.sum_work_arrived) {
+                // Approximate the latest winning schedule with dynamic
+                // deadlines when a new simulation would exceed our budget.
+                dispatch_pol = planner.leader;
+                state.track_par_ws = dispatch_pol.use_par_peak;
+                dispatch_pol.edf_beta = 1.05;
+                dispatch_pol.f_cap = 0;
+            }
+            long long held = accumulate(state.cur_L_gpu.begin(), state.cur_L_gpu.end(), 0LL);
+            // Idle slots plus many unconsumed tensors signal a backlog
+            // of partially executed jobs. Give them a chance to drain.
+            // A single compute-bound device has no cross-device
+            // fragmentation. Avoid blocking its short jobs prematurely.
+            const bool tight = (inst.K > 1 || inst.sum_mem_area_arrived * inst.inv_sum_M >
+                0.28 * inst.sum_work_arrived * inst.inv_KB) && inst.B >= 3 && held > 0.52 * inst.sum_M &&
+                accumulate(state.running.begin(), state.running.end(), 0) < 0.85 * inst.K * inst.B;
+            const bool crowded = held > 0.70 * inst.sum_M &&
+                inst.sum_mem_area_arrived * inst.inv_sum_M < 0.75 * inst.sum_work_arrived * inst.inv_KB;
+            if (inst.N > 35 && state.active_count >= inst.K && (tight || crowded)) {
+                Policy recover = dispatch_pol;
+                recover.active_bonus = 0.20;
+                recover.f_cap = 0;
+                recover.max_active = state.active_count;
+                state.dispatch_at(launch_t, recover, step_decs);
+            } else {
+                state.dispatch_at(launch_t, dispatch_pol, step_decs);
+            }
+        }
 
         if (step_decs.empty()) {
             io.write_zero_flush();
@@ -5370,7 +6671,8 @@ int main() {
             io.flush_out();
         }
 
-        next_ev = min(state.next_event_time(), state.next_online_f_wake(launch_t, online_pol));
+        next_ev = min(state.next_event_time(), state.next_online_f_wake(launch_t, dispatch_pol));
+        if (!planner.plan.empty()) next_ev = planner.plan[planner.pos].start_t;
         has_pending_work = false;
     }
 
